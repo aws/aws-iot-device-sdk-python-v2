@@ -1,85 +1,205 @@
 name: Release
 
-env:
-  GITHUB_TOKEN: ${{ secrets.TAG_PR_TOKEN }}
+# This workflow cuts a new release:
+#   1. Finds the previous vMAJOR.MINOR.PATCH tag and computes the next version
+#      (patch -> {major}.{minor}.{patch+1}, minor -> {major}.{minor+1}.0).
+#   2. Updates the "Latest released version" line in README.md.
+#   3. Commits ("[v<version>] <title>") and pushes the change to main using the deploy key.
+#   4. Tags that commit as v<version> and pushes the tag (tags are never moved).
+#   5. Creates the GitHub release with the given title and notes since the previous tag.
+#   6. Generates the docs and force-pushes them to the `docs` branch.
+#   7. Uploads VERSION.zip to S3, which starts the publish pipeline.
 
 on:
   workflow_dispatch:
     inputs:
       release_type:
+        description: 'Release type'
+        required: true
         type: choice
-        description: "Release type:"
-        required: true
         options:
-          - bug fix (PATCH)
-          - new feature (MINOR)
+          - patch
+          - minor
       release_title:
-        description: "The title of the release"
+        description: 'The title of the release'
         required: true
+        type: string
+      dry_run:
+        description: 'Dry run: compute the version and commit locally, but do not push, tag, release, or publish'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write   # Required for OIDC authentication with AWS
+  contents: write   # Required to checkout and create the release
+
+env:
+  AWS_REGION: us-east-1
+  GH_TOKEN: ${{github.token}}
+  DEPLOY_KEY_SECRET_ID: github-deploy-key/${{ github.repository }}
+  CI_IOT_CONTAINERS: arn:aws:iam::123124136734:role/CRT_IoT_Containers
+  CI_V2_RELEASE_S3_ROLE: arn:aws:iam::180635532705:role/CI_V2_RELEASE_S3_ROLE
+  VERSION_SECRET_ID: ci/python_v2_version
 
 jobs:
-  update-version:
+  release:
     runs-on: ubuntu-22.04
-    permissions:
-      contents: write # allow push
-      pull-requests: write # allow making PR
-      id-token: write # This is required for requesting the JWT
-
     steps:
-    - name: Checkout Sources
-      uses: actions/checkout@v2
-      with:
-        fetch-depth: 0
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.CI_IOT_CONTAINERS }}
+          aws-region: ${{ env.AWS_REGION }}
 
-    - name: Make new release
-      env:
-        TITLE: ${{ github.event.inputs.release_title }}
-        RELEASE_TYPE: ${{ github.event.inputs.release_type }}
-      run: |
-        # Escape special characters
-        TITLE=$(echo ${TITLE//[\"]\\\"})
-        TITLE=$(echo ${TITLE//[\']\\\'})
-        TITLE=$(echo ${TITLE//[\$]})
+      - name: Retrieve deploy key and setup SSH
+        run: |
+          # Retrieve the private key from Secrets Manager
+          DEPLOY_KEY=$(aws secretsmanager get-secret-value --secret-id "$DEPLOY_KEY_SECRET_ID" --query SecretString --output text | jq -r '.private_key')
+          # Set up SSH configuration
+          mkdir -p ~/.ssh
+          echo "$DEPLOY_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
 
-        ./utils/publish-release.sh "$RELEASE_TYPE" "$TITLE"
+          # Add GitHub to known hosts to avoid host verification prompt
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts
 
-    - name: Generate documentation
-      run: |
-        python3 -m pip install sphinx
-        python3 -m pip install --verbose .
-        ./make-docs.py
+          # Configure SSH to use the key for GitHub
+          cat > ~/.ssh/config << EOF
+          Host github.com
+            HostName github.com
+            User git
+            IdentityFile ~/.ssh/deploy_key
+          EOF
+          chmod 600 ~/.ssh/config
 
-    - name: Commit documentation
-      run: |
-        git config --local user.email "action@github.com"
-        git config --local user.name "GitHub Action"
-        git add --force docs/
-        current_version=$(git describe --tags --abbrev=0)
-        git commit --message="Update Docs: ${current_version}"
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
 
-    - name: Push generated documentation to docs branch
-      uses: ad-m/github-push-action@v0.6.0
-      with:
-        github_token: ${{ github.token }}
-        branch: docs
+      - name: Configure git to use SSH with deploy key
+        run: |
+          git remote set-url origin git@github.com:${{ github.repository }}.git
+          git config --local user.email "aws-sdk-common-runtime@amazon.com"
+          git config --local user.name "aws-crt-bot"
+
+      - name: Compute next version from previous tag
+        id: version
+        env:
+          RELEASE_TYPE: ${{ inputs.release_type }}
+        run: |
+          # Highest vMAJOR.MINOR.PATCH tag; skips beta/rc tags.
+          PREV_TAG=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+          if [ -z "$PREV_TAG" ]; then
+            echo " No previous vMAJOR.MINOR.PATCH tag found"
+            exit 1
+          fi
+
+          IFS=. read -r MAJOR MINOR PATCH <<< "${PREV_TAG#v}"
+          case "$RELEASE_TYPE" in
+            patch) PATCH=$((PATCH + 1)) ;;
+            minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+            *) echo "Unknown release type: $RELEASE_TYPE"; exit 1 ;;
+          esac
+          VERSION="${MAJOR}.${MINOR}.${PATCH}"
+
+          echo "Previous tag: $PREV_TAG -> new version: $VERSION"
+          echo "prev_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Update README
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          sed -i -r "s/.*Latest released version:.*/Latest released version: v${VERSION}/" README.md
+          grep -q "Latest released version: v${VERSION}" README.md
+
+      - name: Commit version bump
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_TITLE: ${{ inputs.release_title }}
+        run: |
+          git add README.md
+          git commit -m "[v$VERSION] $RELEASE_TITLE"
+
+      - name: Push to main
+        if: ${{ !inputs.dry_run }}
+        run: git push origin main
+
+      - name: Tag the version commit
+        if: ${{ !inputs.dry_run }}
+        env:
+          TAG_NAME: ${{ steps.version.outputs.tag }}
+        run: |
+          git tag "$TAG_NAME"
+          git push origin "refs/tags/$TAG_NAME"
+
+      - name: Create GitHub release
+        if: ${{ !inputs.dry_run }}
+        env:
+          TAG_NAME: ${{ steps.version.outputs.tag }}
+          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+          RELEASE_TITLE: ${{ inputs.release_title }}
+        run: |
+          # Major version 0 is a pre-release.
+          PRERELEASE_FLAG=""
+          if [[ "$TAG_NAME" == v0.* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          gh release create "$TAG_NAME" \
+            --repo "${{ github.repository }}" \
+            --title "$RELEASE_TITLE" \
+            --generate-notes \
+            --notes-start-tag "$PREV_TAG" \
+            --verify-tag \
+            $PRERELEASE_FLAG
+
+      - name: Generate documentation
+        run: |
+          python3 -m pip install sphinx
+          python3 -m pip install --verbose .
+          ./make-docs.py
+
+      - name: Commit documentation
+        env:
+          TAG_NAME: ${{ steps.version.outputs.tag }}
+        run: |
+          git add --force docs/
+          git commit --message="Update Docs: ${TAG_NAME}"
+
+      - name: Push generated documentation to docs branch
+        if: ${{ !inputs.dry_run }}
         # Force push so that `docs` branch always looks like `main`,
         # but with 1 additional "update docs" commit.
-        # This seems simpler than trying to cleanly merge `main` into
-        # `docs` each time.
-        force: true
+        run: git push --force origin HEAD:refs/heads/docs
 
-    - name: configure AWS credentials (Release)
-      uses: aws-actions/configure-aws-credentials@v4
-      with:
-        role-to-assume: arn:aws:iam::180635532705:role/CI_V2_RELEASE_S3_ROLE
-        aws-region: us-east-1
+      - name: Configure AWS credentials (publish)
+        if: ${{ !inputs.dry_run }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.CI_V2_RELEASE_S3_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
 
-    - name: "Create VERSION file and trigger release"
-      run: |
-        version=$(git describe --tags --abbrev=0)
-        version_without_v=$(echo ${version} | cut -f2 -dv)
-        echo "${version_without_v}" > VERSION
+      - name: Create VERSION file and trigger publish
+        if: ${{ !inputs.dry_run }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          echo "$VERSION" > VERSION
+          zip VERSION.zip VERSION
+          S3_URL=$(aws secretsmanager get-secret-value --secret-id "$VERSION_SECRET_ID" --query SecretString --output text)
+          aws s3 cp VERSION.zip "$S3_URL"
 
-        zip VERSION.zip VERSION
-        export S3_URL=$(aws secretsmanager get-secret-value --secret-id ci/python_v2_version --query "SecretString" | cut -f2 -d\")
-        aws s3 cp VERSION.zip $S3_URL
+      - name: Dry run summary
+        if: ${{ inputs.dry_run }}
+        env:
+          TAG_NAME: ${{ steps.version.outputs.tag }}
+          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+          RELEASE_TITLE: ${{ inputs.release_title }}
+        run: |
+          git show --stat HEAD~1
+          echo "Dry run: skipped push to main, tag $TAG_NAME, release '$RELEASE_TITLE' (notes since $PREV_TAG), docs push, and publish"
