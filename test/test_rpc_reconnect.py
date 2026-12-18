@@ -97,21 +97,18 @@ class ConnectionReconnectTest(TestCase):
             bootstrap=MagicMock(),
             connect_message_amender=MessageAmendment.create_authtoken_amender(authtoken_provider))
 
-    def test_reconnect_before_connect_raises(self, crt_connect):
-        with self.assertRaises(RuntimeError):
-            self._connection().reconnect()
-
-    def test_reconnect_while_connected_raises(self, crt_connect):
+    def test_connect_while_connected_raises(self, crt_connect):
         server = FakeServer(crt_connect)
         connection = self._connection()
-        future = connection.connect(RecordingLifecycleHandler())
+        lifecycle_handler = RecordingLifecycleHandler()
+        future = connection.connect(lifecycle_handler)
         server.accept()
         future.result(TIMEOUT)
 
         with self.assertRaises(RuntimeError):
-            connection.reconnect()
+            connection.connect(lifecycle_handler)
 
-    def test_reconnect_after_the_server_closed_the_connection(self, crt_connect):
+    def test_connect_again_after_the_server_closed_the_connection(self, crt_connect):
         server = FakeServer(crt_connect)
         tokens = iter(["token-before-restart", "token-after-restart"])
         connection = self._connection(lambda: next(tokens))
@@ -126,7 +123,7 @@ class ConnectionReconnectTest(TestCase):
         server.close_connection(closed_reason)
         self.assertEqual([closed_reason], lifecycle_handler.disconnect_reasons)
 
-        second = connection.reconnect()
+        second = connection.connect(lifecycle_handler)
         server.accept()
 
         self.assertIsNone(second.result(TIMEOUT))
@@ -135,7 +132,7 @@ class ConnectionReconnectTest(TestCase):
         self.assertEqual(2, lifecycle_handler.connects)
         self.assertEqual(2, crt_connect.call_count)
 
-    def test_reconnect_after_a_failed_attempt(self, crt_connect):
+    def test_connect_again_after_a_failed_attempt(self, crt_connect):
         # e.g. the server is still restarting: the application keeps retrying
         server = FakeServer(crt_connect)
         connection = self._connection()
@@ -146,21 +143,23 @@ class ConnectionReconnectTest(TestCase):
         server.refuse_socket(refused)
         self.assertIs(refused, first.exception(TIMEOUT))
 
-        second = connection.reconnect()
+        second = connection.connect(lifecycle_handler)
         server.accept()
 
         self.assertIsNone(second.result(TIMEOUT))
         self.assertEqual(1, lifecycle_handler.connects)
 
-    def test_client_reconnect_reopens_its_connection(self, crt_connect):
+    def test_client_connection_connects_again(self, crt_connect):
         server = FakeServer(crt_connect)
         connection = self._connection()
         client = Client(connection, ShapeIndex([]))
-        connection.connect(RecordingLifecycleHandler())
+        self.assertIs(connection, client.connection)
+        lifecycle_handler = RecordingLifecycleHandler()
+        connection.connect(lifecycle_handler)
         server.accept()
         server.close_connection()
 
-        reconnected = client.reconnect()
+        reconnected = client.connection.connect(lifecycle_handler)
         server.accept()
 
         self.assertIsNone(reconnected.result(TIMEOUT))

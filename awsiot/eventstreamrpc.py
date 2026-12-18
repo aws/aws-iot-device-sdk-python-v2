@@ -421,8 +421,6 @@ class Connection:
         self._connect_message_amender = connect_message_amender
 
         self._synced = Connection._Synced()
-        # lifecycle handler of the latest connect(), reused by reconnect()
-        self._lifecycle_handler = None  # type: Optional[LifecycleHandler]
 
     def connect(self, lifecycle_handler: LifecycleHandler) -> Future:
         """
@@ -465,7 +463,6 @@ class Connection:
                     bootstrap=self._bootstrap,
                     socket_options=self._socket_options,
                     tls_connection_options=self._tls_connection_options)
-                self._lifecycle_handler = lifecycle_handler
             except Exception as e:
                 synced.current_handler = None
                 synced.connect_future = None
@@ -473,36 +470,6 @@ class Connection:
                 synced.state = _ClientState.DISCONNECTED
                 raise e
         return future
-
-    def reconnect(self) -> Future:
-        """
-        Asynchronously open the network connection again, after it has
-        finished closing/disconnecting (e.g. because the server closed it).
-
-        This is :meth:`connect()` with the lifecycle handler passed to the
-        latest :meth:`connect()` call. The `connect_message_amender` is called
-        again, so an amender created with
-        :meth:`MessageAmendment.create_authtoken_amender()` sends the current
-        token.
-
-        Operations and streams of the previous connection are not restored:
-        the application must create them again once connected.
-
-        Returns:
-            A Future which completes when the connection succeeds or fails.
-            If successful, the Future will contain None.
-            Otherwise it will contain an exception explaining the reason
-            for failure.
-
-        Raises:
-            RuntimeError: If :meth:`connect()` was never called, or if the
-                connection is not closed yet.
-        """
-        with self._synced:
-            lifecycle_handler = self._lifecycle_handler
-        if lifecycle_handler is None:
-            raise RuntimeError("connect() must be called before reconnect()")
-        return self.connect(lifecycle_handler)
 
     def close(self, reason: Optional[Exception] = None) -> Future:
         """
@@ -896,22 +863,26 @@ class Client:
         """
         return self._connection.close(reason=reason)
 
-    def reconnect(self) -> Future:
+    @property
+    def connection(self) -> Connection:
         """
-        Asynchronously open the connection again, after it has finished
-        closing/disconnecting (e.g. because the server restarted).
+        The :class:`Connection` used by this client.
 
-        Without a reconnect, every new operation fails with
-        :class:`ConnectionClosedError` once the connection is closed.
-        See :meth:`Connection.reconnect()`.
+        The client does not reconnect by itself. Once the connection is
+        closed (e.g. because the server restarted), every new operation fails
+        with :class:`ConnectionClosedError`. To open the same connection
+        again, call :meth:`Connection.connect()` on it after it has finished
+        closing, for example::
 
-        Returns:
-            A Future which completes when the connection succeeds or fails.
-            If successful, the Future will contain None.
-            Otherwise it will contain an exception explaining the reason
-            for failure.
+            client.connection.connect(lifecycle_handler)
+
+        This reuses the client and its connection resources. The
+        `connect_message_amender` is called again, so an amender created with
+        :meth:`MessageAmendment.create_authtoken_amender()` sends the current
+        token. Operations and streams of the previous connection are not
+        restored: create them again once connected.
         """
-        return self._connection.reconnect()
+        return self._connection
 
     def _new_operation(self, operation_type: type, stream_handler: StreamResponseHandler = None):
         return operation_type(stream_handler, self._shape_index, self._connection)

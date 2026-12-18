@@ -30,10 +30,11 @@ def connect(*,
 
     The client does not reconnect by itself: once the connection is closed (e.g. because the
     Greengrass nucleus restarted), every new operation fails with
-    :class:`awsiot.eventstreamrpc.ConnectionClosedError`. Call
-    :meth:`~awsiot.eventstreamrpc.Client.reconnect` (``client.reconnect()``, or
-    ``client_v2.client.reconnect()`` for a :class:`~awsiot.greengrasscoreipc.clientv2.GreengrassCoreIPCClientV2`)
-    to open the connection again, e.g. when
+    :class:`awsiot.eventstreamrpc.ConnectionClosedError`. To open the same connection again, call
+    :meth:`~awsiot.eventstreamrpc.Connection.connect` on the client's
+    :attr:`~awsiot.eventstreamrpc.Client.connection` (``client.connection.connect(lifecycle_handler)``,
+    or ``client_v2.client.connection.connect(lifecycle_handler)`` for a
+    :class:`~awsiot.greengrasscoreipc.clientv2.GreengrassCoreIPCClientV2`), e.g. when
     :meth:`~awsiot.eventstreamrpc.LifecycleHandler.on_disconnect` is invoked (do not block on the
     returned future inside that callback). Streaming operations such as subscriptions must then be
     created again.
