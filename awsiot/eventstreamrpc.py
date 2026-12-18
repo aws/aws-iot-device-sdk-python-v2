@@ -174,8 +174,30 @@ class MessageAmendment:
             The result is appropriate for passing to the :class:`Connection`'s
             `connect_message_amender` init arg.
         """
+        return MessageAmendment.create_authtoken_amender(lambda: authtoken)
+
+    @staticmethod
+    def create_authtoken_amender(authtoken_provider: Callable[[], str]) -> Callable[[], 'MessageAmendment']:
+        """
+        Create function that amends payload: `b'{"authToken": "..."}'`,
+        asking `authtoken_provider` for the token every time it is called.
+
+        The amender is called whenever a network connection is being
+        established, including every reconnect. Use this when the token can
+        change over the life of the application, so that a reconnect uses the
+        current token instead of the one that was valid at the first connect.
+
+        Args:
+            authtoken_provider: Callable returning the value of "authToken"
+                in the payload. If it raises, the connection attempt fails
+                with that exception.
+
+        Returns:
+            The result is appropriate for passing to the :class:`Connection`'s
+            `connect_message_amender` init arg.
+        """
         def _amend():
-            payload_str = '{"authToken": "%s"}' % authtoken
+            payload_str = json.dumps({"authToken": authtoken_provider()})
             return MessageAmendment(payload=payload_str.encode())
 
         return _amend
@@ -840,6 +862,27 @@ class Client:
             of None if the shutdown was clean and user-initiated.
         """
         return self._connection.close(reason=reason)
+
+    @property
+    def connection(self) -> Connection:
+        """
+        The :class:`Connection` used by this client.
+
+        The client does not reconnect by itself. Once the connection is
+        closed (e.g. because the server restarted), every new operation fails
+        with :class:`ConnectionClosedError`. To open the same connection
+        again, call :meth:`Connection.connect()` on it after it has finished
+        closing, for example::
+
+            client.connection.connect(lifecycle_handler)
+
+        This reuses the client and its connection resources. The
+        `connect_message_amender` is called again, so an amender created with
+        :meth:`MessageAmendment.create_authtoken_amender()` sends the current
+        token. Operations and streams of the previous connection are not
+        restored: create them again once connected.
+        """
+        return self._connection
 
     def _new_operation(self, operation_type: type, stream_handler: StreamResponseHandler = None):
         return operation_type(stream_handler, self._shape_index, self._connection)
